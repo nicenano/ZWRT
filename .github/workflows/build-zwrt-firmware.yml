@@ -1,0 +1,181 @@
+# -----------------------------------------------------------------------------
+# ZWRT 固件自动编译工作流（GitHub Actions）
+#   仓库   : nicenano/ZWRT   （上游 fxfall/ZWRT，默认分支 master）
+#   平台   : Target System = ZTE SoCs，Subtarget = ZX279133 based boards
+#   机型   : ZTE ZXHN F7005MV3 (zte_f7005mv3) + STAR SG350H (star_sg350h)
+#   产物   : bin/targets/zte/zx279133/ 下的 sysupgrade.bin / initramfs.itb
+#   命名   : <原固件名>_<编译日期时间>_kernel<内核版本>.<扩展名>
+#   发布   : GitHub Release（默认标签 zwrt-<编译日期时间>）
+#
+# 放置位置: 仓库根目录 .github/workflows/build-zwrt-firmware.yml
+# -----------------------------------------------------------------------------
+name: Build ZWRT Firmware (F7005MV3 + SG350H)
+
+on:
+  # 在仓库 Actions 页面手动触发
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "编译完成后自动创建 / 更新 Release"
+        type: boolean
+        default: true
+      release_tag:
+        description: "自定义 Release 标签（留空则使用 zwrt-<构建日期时间>）"
+        type: string
+        default: ""
+  # 推送 v* 标签时自动编译并发布
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1) 并行编译两个机型
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - device: zte_f7005mv3
+            name: ZTE-ZXHN-F7005MV3
+          - device: star_sg350h
+            name: STAR-SG350H
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free up disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev \
+            lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate .config for ${{ matrix.device }}
+        run: |
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${{ matrix.device }}=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          EOF
+          make defconfig
+
+      - name: Download package sources
+        run: make download -j"$(nproc)" V=s || make download -j1 V=s
+
+      - name: Compile firmware
+        run: make -j"$(nproc)" || make -j1 V=s
+
+      - name: Rename firmware with build date and kernel version
+        run: |
+          set -euo pipefail
+          BUILD_DATE="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
+          # 内核版本明细来自 target/linux/generic/kernel-7.3，形如 "LINUX_VERSION-7.3 = .8" -> 7.3.8
+          KVER_SUFFIX="$(sed -n 's/^LINUX_VERSION-7\.3[[:space:]]*=[[:space:]]*//p' target/linux/generic/kernel-7.3 | head -n1 | tr -d '[:space:]')"
+          case "${KVER_SUFFIX}" in
+            .*) KERNEL_VERSION="7.3${KVER_SUFFIX}" ;;
+            "") KERNEL_VERSION="unknown" ;;
+            *)  KERNEL_VERSION="${KVER_SUFFIX}" ;;
+          esac
+          echo "编译日期时间 = ${BUILD_DATE}"
+          echo "内核版本     = ${KERNEL_VERSION}"
+          mkdir -p staging
+          shopt -s nullglob
+          count=0
+          for f in bin/targets/zte/zx279133/*.bin bin/targets/zte/zx279133/*.itb bin/targets/zte/zx279133/*.tar; do
+            base="$(basename "${f}")"
+            stem="${base%.*}"
+            ext="${base##*.}"
+            cp -v "${f}" "staging/${stem}_${BUILD_DATE}_kernel${KERNEL_VERSION}.${ext}"
+            count=$((count + 1))
+          done
+          if [ "${count}" -eq 0 ]; then
+            echo "::error::未找到任何固件产物，请检查编译是否成功"
+            exit 1
+          fi
+          echo "共收集到 ${count} 个固件文件："
+          ls -lh staging
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ matrix.device }}
+          path: staging/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 2) 汇总产物并发布到 Release
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.create_release }}
+    steps:
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List firmware files
+        run: ls -lh dist
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "${TAG}" ]; then
+            if [ "${{ github.event_name }}" = "push" ]; then
+              TAG="${{ github.ref_name }}"
+            else
+              SAMPLE="$(ls dist/*.bin dist/*.itb 2>/dev/null | head -n1 || true)"
+              TAG="$(basename "${SAMPLE}" 2>/dev/null | grep -oE '[0-9]{8}-[0-9]{4}' | head -n1 || true)"
+              if [ -z "${TAG}" ]; then
+                TAG="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
+              fi
+              TAG="zwrt-${TAG}"
+            fi
+          fi
+          echo "使用的 Release 标签: ${TAG}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ZWRT 固件 ${{ steps.meta.outputs.tag }}
+          files: dist/*
+          draft: false
+          prerelease: false
+          generate_release_notes: true
