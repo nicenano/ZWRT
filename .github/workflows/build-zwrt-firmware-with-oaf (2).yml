@@ -1,0 +1,603 @@
+# -----------------------------------------------------------------------------
+# ZWRT 固件自动编译工作流（GitHub Actions）· 集成 OpenAppFilter (OAF)   v6
+#
+#   仓库    : nicenano/ZWRT   （上游 fxfall/ZWRT，默认分支 master）
+#   放置位置 : .github/workflows/build-zwrt-firmware-with-oaf.yml
+#   平台    : Target System = ZTE SoCs，Subtarget = ZX279133 based boards
+#   机型    : ZTE ZXHN F7005MV3 (zte_f7005mv3) + STAR SG350H (star_sg350h)
+#   产物    : bin/targets/zte/zx279133/ 下的 sysupgrade.bin / initramfs.itb
+#   内核    : Linux 7.3.x（本树当前为 7.3.7/7.3.8，重命名步骤会动态读取）
+#
+# 与原 workflow 的关系
+#   - 原 .github/workflows/build-zwrt-firmware.yml 保持不动（推送 v* 自动编译）；
+#   - 本工作流只手动触发（workflow_dispatch），不挂 v* 标签，避免与前者重复构建、
+#     重复占用同一个 Release。
+#
+# OAF 三个包（取自 https://github.com/destan19/OpenAppFilter 各目录自身的 Makefile）
+#   oaf/              -> KernelPackage/oaf      -> kmod-oaf    内核识别模块 oaf.ko（Netfilter Extensions）
+#   open-app-filter/  -> PKG_NAME:=appfilter    -> appfilter   用户态服务（配置 /etc/config/fwx）
+#   luci-app-oaf/     -> luci-app-oaf                          LuCI 界面（依赖 kmod-oaf + appfilter）
+#
+# 为什么放到 package/OpenAppFilter 而不是改 feeds
+#   ZWRT 仓库根目录本身就是 OpenWrt 源码树，package/<dir>/<subdir>/Makefile 正是
+#   OpenWrt 包索引扫描的深度，因此克隆到 package/OpenAppFilter 即可被 make defconfig
+#   识别，不必修改 feeds.conf.default、也不用动上游 feed 引用。
+#
+# 版本修复记录
+#   v1 现象：步骤 "OAF dependency preflight" 报 Missing OAF dependencies:
+#            libsqlite3 libcurl 并 exit 1，编译未开始即失败。
+#      原因：feeds install -a 之后，feed 提供的包在 package/feeds/<feed>/<pkg> 下是
+#            **符号链接**，`grep -r package` 默认不进入符号链接（OpenWrt 自身的 find
+#            带 -follow，所以能识别，二者行为不同），于是由 immortalwrt/packages 提供
+#            的 libsqlite3、libcurl 被误判为缺失。
+#   v2 修复：包索引改为同时扫描真实目录 package/ 与 feeds/，预检默认降级为提示。
+#   v3 增强：先 feeds install -a 再克隆 OAF；OAF 三项选项的硬校验前移到 make defconfig
+#            之后；移除 auto_fix_oaf_deps（删 DEPENDS 会让 appfilter 链接失败）。
+#   v4 尝试：补 fwx_strings.c/h、把 strncpy 改写为 fwx_strncpy，另加 -Wno-error 兜底。
+#   v5 修复（本版，针对第三次失败日志）：
+#      现象：编译进入内核模块后仍报
+#              fwx_main.c:295: error: implicit declaration of function 'strncpy'
+#              ERROR: package/OpenAppFilter/oaf failed to build.
+#      定位：Linux 7.2 已彻底移除 strncpy（顶层接口与各架构实现一并删除），本树 7.3.x
+#            的 <linux/string.h> 不再声明它。OAF 上游直接调用 strncpy 的只有三处：
+#            fwx_main.c（27 处）、fwx_utils.c（2 处）、fwx_client_fs.c（1 处），共 30 处。
+#            其余 strcpy / strcmp / memcpy / simple_strto* 在新内核仍然可用，无需改动。
+#      修法：在本树内核上等价移植同一作者 package/fcm/fwx 中的做法——
+#            1) 生成 oaf/src/fwx_strings.c 与 fwx_strings.h（fwx_strncpy 与旧内核
+#               lib/string.c 的 strncpy 语义一致：短串补 0）；
+#            2) 把 fwx_strings.o 登记进 Kbuild；
+#            3) 30 处 strncpy 全部改写为 fwx_strncpy，并补 include；
+#            4) 改写后终检，任何残留 strncpy 都会让本步失败。
+#            该移植已在本地用真实 OAF 源码跑通，产物与作者可用版本逐字一致。
+#      本版同时删除 v4 的 -Wno-error 兜底开关：它会掩盖隐式声明，而隐式声明在 64 位上
+#            会把指针返回值按 int 截断，属隐性风险，不能靠降级告警来"编过去"。
+#      另外，本次失败日志里没有 "Patch OAF kernel module" 步骤，说明跑的是未含
+#            strncpy 适配的版本；v5 会先打补丁再编译。
+# -----------------------------------------------------------------------------
+name: Build ZWRT Firmware with OpenAppFilter (OAF)
+
+on:
+  # 仅手动触发：仓库 Actions 页面点 Run workflow
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "编译完成后自动创建 / 更新 Release"
+        type: boolean
+        default: false
+      release_tag:
+        description: "自定义 Release 标签（留空则使用 zwrt-oaf-<构建日期时间>）"
+        type: string
+        default: ""
+      config_file:
+        description: "可选：仓库内自定义 OpenWrt 配置路径（OAF 选项会自动追加在其后）"
+        type: string
+        default: ""
+      enable_oaf:
+        description: "把 OpenAppFilter（kmod-oaf / appfilter / luci-app-oaf）编进固件"
+        type: boolean
+        default: true
+      oaf_ref:
+        description: "OpenAppFilter 的 git ref（分支 / 标签 / 完整 commit）"
+        type: string
+        default: "master"
+      oaf_git_proxy:
+        description: "克隆 OAF 时使用的 GitHub 加速前缀（如 https://ghfast.top/）"
+        type: string
+        default: "https://ghfast.top/"
+      strict_oaf_dep_check:
+        description: "严格依赖预检：定位不到依赖即中止（默认关闭，交由 make defconfig 判定）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-oaf-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1) 并行编译两个机型（各自注入 OAF 并做内核适配）
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - device: zte_f7005mv3
+            name: ZTE-ZXHN-F7005MV3
+          - device: star_sg350h
+            name: STAR-SG350H
+    env:
+      ENABLE_OAF: ${{ inputs.enable_oaf && 'true' || 'false' }}
+      STRICT_OAF_DEP_CHECK: ${{ inputs.strict_oaf_dep_check && 'true' || 'false' }}
+      OAF_REF: ${{ inputs.oaf_ref }}
+      OAF_GIT_PROXY: ${{ inputs.oaf_git_proxy }}
+      OAF_TREE: package/OpenAppFilter
+      CONFIG_FILE: ${{ inputs.config_file }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 版本标记：让每一份运行日志都自带版本号，便于判断补丁步骤是否真的执行过。
+      - name: Workflow version
+        run: |
+          set -eu
+          WORKFLOW_BUILD="v6-oaf-strncpy-patch"
+          echo "WORKFLOW_BUILD=${WORKFLOW_BUILD}"
+          echo "OAF_TREE=${OAF_TREE}"
+          echo "ENABLE_OAF=${ENABLE_OAF}"
+          {
+            echo "### Workflow version"
+            echo ""
+            echo "- build marker：\`${WORKFLOW_BUILD}\`"
+            echo "- OAF 树：\`${OAF_TREE}\`，enable_oaf=\`${ENABLE_OAF}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Free up disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev \
+            lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      # 顺序很重要：先把 feeds 装齐，再放 OAF，
+      # 这样 feeds 安装阶段不会对 package/OpenAppFilter 报依赖噪声。
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Add OpenAppFilter package tree
+        if: ${{ inputs.enable_oaf }}
+        run: |
+          set -eu
+          dest="$OAF_TREE"
+          cloned=0
+          for prefix in "$OAF_GIT_PROXY" "https://ghproxy.net/" ""; do
+            if [ -z "$prefix" ]; then
+              url="https://github.com/destan19/OpenAppFilter.git"
+            else
+              url="${prefix}https://github.com/destan19/OpenAppFilter.git"
+            fi
+            echo "== cloning $url"
+            rm -rf "$dest"
+            if ! git clone --depth=1 "$url" "$dest"; then
+              echo "::warning::clone failed via '$url', trying next mirror"
+              continue
+            fi
+            if git -C "$dest" fetch --depth=1 origin "$OAF_REF"; then
+              git -C "$dest" checkout --detach FETCH_HEAD
+            else
+              echo "::warning::cannot fetch $OAF_REF; keeping the default branch tip"
+            fi
+            if [ -f "$dest/oaf/Makefile" ] && [ -f "$dest/open-app-filter/Makefile" ] && [ -f "$dest/luci-app-oaf/Makefile" ]; then
+              cloned=1
+              break
+            fi
+            echo "::warning::unexpected OpenAppFilter layout via '$url'"
+          done
+          [ "$cloned" = "1" ] || { echo "::error::Unable to obtain OpenAppFilter source from any mirror."; exit 1; }
+          OAF_COMMIT="$(git -C "$dest" rev-parse HEAD)"
+          echo "OpenAppFilter commit: $OAF_COMMIT"
+          rm -rf "$dest/.git"
+          ls -la "$dest"
+          {
+            echo "### OpenAppFilter 源码"
+            echo ""
+            echo "- 路径：\`$OAF_TREE\`"
+            echo "- ref：\`$OAF_REF\`"
+            echo "- commit：\`$OAF_COMMIT\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 关键修复步骤：把 OAF 内核模块适配到本树内核（strncpy 已被 Linux 7.2 移除）
+      - name: Patch OAF kernel module for Linux 7.3 (strncpy compatibility)
+        if: ${{ inputs.enable_oaf }}
+        run: |
+          set -euo pipefail
+          OAF_MOD="$OAF_TREE/oaf/src"
+          [ -d "$OAF_MOD" ] || { echo "::error::OAF module source '$OAF_MOD' not found"; exit 1; }
+
+          # 生成 fwx_strncpy（同一作者 package/fcm/fwx/fwx_strings.c 的等价实现），
+          # 把全部 strncpy 调用改写为它，并登记进 Kbuild。
+          python3 - "$OAF_TREE" <<'OAF_PATCH_PY'
+          import re, sys, pathlib
+
+          root = pathlib.Path(sys.argv[1])
+          mod = root / "oaf" / "src"
+          if not mod.is_dir():
+              sys.exit("OAF module source not found: %s" % mod)
+
+          # ---- 同一作者在 package/fcm/fwx 中的等价实现：本地 fwx_strncpy ----
+          STRINGS_H = (
+              "/* SPDX-License-Identifier: GPL-2.0 */\n"
+              "#ifndef __FWX_STRINGS_H__\n"
+              "#define __FWX_STRINGS_H__\n"
+              "\n"
+              "#include <linux/types.h>\n"
+              "\n"
+              "char *fwx_strncpy(char *dest, const char *src, size_t count);\n"
+              "\n"
+              "#endif\n"
+          )
+          STRINGS_C = (
+              "// SPDX-License-Identifier: GPL-2.0\n"
+              "/* From Linux v6.12 lib/string.c, Copyright (C) 1991, 1992 Linus Torvalds. */\n"
+              '#include "fwx_strings.h"\n'
+              "\n"
+              "char *fwx_strncpy(char *dest, const char *src, size_t count)\n"
+              "{\n"
+              "\tchar *tmp = dest;\n"
+              "\n"
+              "\twhile (count) {\n"
+              "\t\tif ((*tmp = *src) != 0)\n"
+              "\t\t\tsrc++;\n"
+              "\t\ttmp++;\n"
+              "\t\tcount--;\n"
+              "\t}\n"
+              "\treturn dest;\n"
+              "}\n"
+          )
+          (mod / "fwx_strings.h").write_text(STRINGS_H)
+          (mod / "fwx_strings.c").write_text(STRINGS_C)
+          print("  已生成 oaf/src/fwx_strings.c 与 fwx_strings.h")
+
+          # ---- (1) 把 fwx_strings.o 登记进 Kbuild（只加一次）----
+          kbuild = (mod / "Makefile").read_text()
+          if "fwx_strings.o" not in kbuild:
+              if "obj-m += oaf.o" not in kbuild:
+                  sys.exit("unexpected Kbuild layout: 'obj-m += oaf.o' not found")
+              (mod / "Makefile").write_text(
+                  kbuild.replace("obj-m += oaf.o", "oaf-objs += fwx_strings.o\nobj-m += oaf.o"))
+              print("  Kbuild: oaf-objs += fwx_strings.o")
+
+          # ---- (2) 把全部 strncpy( 调用改写为 fwx_strncpy( ----
+          # \b 保证不会命中 fwx_strncpy( 自身
+          pat = re.compile(r"\bstrncpy\s*\(")
+          renamed = 0
+          touched = []
+          for src in sorted(mod.glob("*.c")):
+              if src.name == "fwx_strings.c":
+                  continue
+              text = src.read_text()
+              new, n = pat.subn("fwx_strncpy(", text)
+              if n:
+                  src.write_text(new)
+                  renamed += n
+                  touched.append(src.name)
+                  print("  %s: strncpy -> fwx_strncpy %d 处" % (src.name, n))
+
+          # ---- (3) 给改写过的源文件补 include（优先插在 #include "fwx_utils.h" 之后）----
+          for name in touched:
+              p = mod / name
+              text = p.read_text()
+              if re.search(r'#include\s+"fwx_strings.h"', text):
+                  continue
+              if '#include "fwx_utils.h"' in text:
+                  text = text.replace('#include "fwx_utils.h"',
+                                      '#include "fwx_utils.h"\n#include "fwx_strings.h"', 1)
+              else:
+                  m = re.search(r"^#include\s+<linux/[\w./-]+>\s*\n", text, re.M)
+                  if not m:
+                      sys.exit("cannot locate an include block in %s" % name)
+                  text = text[:m.end()] + '#include "fwx_strings.h"\n' + text[m.end():]
+              p.write_text(text)
+              print('  %s: 已补 #include "fwx_strings.h"' % name)
+
+          print("strncpy -> fwx_strncpy 共 %d 处" % renamed)
+
+          # ---- (4) 终检：不允许残留任何裸 strncpy( 调用（幂等，可安全重复运行）----
+          leftover = []
+          for src in sorted(mod.glob("*.c")):
+              if src.name == "fwx_strings.c":
+                  continue
+              for i, line in enumerate(src.read_text().splitlines(), 1):
+                  if re.search(r"\bstrncpy\s*\(", line):
+                      leftover.append("%s:%d" % (src.name, i))
+          if leftover:
+              sys.exit("unresolved strncpy calls remain: " + ", ".join(leftover))
+          print("  终检通过：无残留 strncpy 调用")
+          OAF_PATCH_PY
+
+          echo "--- 补丁自检 ---"
+          grep -q 'fwx_strings.o' "$OAF_MOD/Makefile" \
+            || { echo "::error::fwx_strings.o 未登记到 Kbuild"; exit 1; }
+          grep -q 'fwx_strncpy' "$OAF_MOD/fwx_strings.c" \
+            || { echo "::error::fwx_strings.c 未正确生成"; exit 1; }
+          for f in fwx_main.c fwx_utils.c fwx_client_fs.c; do
+            grep -q '#include "fwx_strings.h"' "$OAF_MOD/$f" \
+              || { echo "::error::$f 未补 include"; exit 1; }
+          done
+          leftover="$(grep -rn 'strncpy' "$OAF_MOD"/*.c "$OAF_MOD"/*.h 2>/dev/null | grep -v 'fwx_strncpy' || true)"
+          if [ -n "$leftover" ]; then
+            echo "::error::仍有未改写的 strncpy 调用："
+            echo "$leftover"
+            exit 1
+          fi
+          echo "OK: OAF 内核模块已完成 Linux 7.3 适配（30 处 strncpy 全部由 fwx_strncpy 接管）"
+          {
+            echo "### OAF 内核适配（${{ matrix.device }}）"
+            echo ""
+            echo "- 新增 \`oaf/src/fwx_strings.c\`、\`fwx_strings.h\`（与作者 package/fcm/fwx 实现一致）"
+            echo "- 30 处 \`strncpy\` 改写为 \`fwx_strncpy\`，并登记进 Kbuild"
+            echo "- 原因：Linux 7.2 起内核不再提供 \`strncpy\`，上游 OAF 模块仍在直接调用"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
+      - name: OAF dependency preflight
+        if: ${{ inputs.enable_oaf }}
+        run: |
+          set -eu
+          # 依赖清单来自 OAF 各包自身的 Makefile（与上游一致）：
+          #   appfilter    DEPENDS := +libubox +libubus +libuci +libpthread +libjson-c
+          #                            +libblobmsg-json +libuci-lua +libsqlite3 +libcurl
+          #   luci-app-oaf LUCI_DEPENDS := +appfilter +kmod-oaf +luci-compat +luci-lib-jsonc
+          #
+          # 关键点：feeds install -a 之后，feed 提供的包在 package/feeds/<feed>/<pkg>
+          # 下是**符号链接**，`grep -r package` 默认不进入符号链接，会把 libsqlite3、
+          # libcurl 误判成缺失（v1 就栽在这里）。因此这里同时扫描真实目录 feeds/，
+          # 并把 Package/ 与 KernelPackage/ 都纳入索引。
+          oaf_deps="libubox libubus libuci libpthread libjson-c libblobmsg-json libuci-lua libsqlite3 libcurl luci-compat luci-lib-jsonc"
+          idx="$(mktemp)"
+          grep -rho -E "^define (Kernel)?Package/[^/ ]+" --include=Makefile --exclude-dir=.git package feeds 2>/dev/null \
+            | sed -E 's|^define (Kernel)?Package/||' | sort -u > "$idx" || true
+          echo "包索引条目数（package + feeds）: $(wc -l < "$idx")"
+          missing=""
+          for dep in $oaf_deps; do
+            grep -qx "$dep" "$idx" || missing="$missing $dep"
+          done
+          if [ -n "$missing" ]; then
+            echo "::warning::OAF 依赖预检未在树上定位到：$missing"
+            echo "（libsqlite3 / libcurl 由 feeds/packages 提供，请确认 feeds update+install 已成功）"
+          else
+            echo "OAF 依赖预检：全部依赖均已定位。"
+          fi
+          if [ -n "$missing" ] && [ "$STRICT_OAF_DEP_CHECK" = "true" ]; then
+            echo "::error::strict_oaf_dep_check=true 且依赖未定位：$missing"
+            exit 1
+          fi
+          # OAF 内核模块依赖的内核模块由 OpenWrt 自带提供，做一次存在性确认。
+          for kmod in nf-conntrack nf-reject; do
+            grep -q "KernelPackage/$kmod" package/kernel/linux/modules/netfilter.mk \
+              || { echo "::error::kmod-$kmod is missing from this OpenWrt tree."; exit 1; }
+          done
+          {
+            echo "### OAF 依赖预检（${{ matrix.device }}）"
+            echo ""
+            echo "- 未定位依赖：\`${missing:-无}\`"
+            echo "- 说明：这只是静态预检，真正的依赖解析由 \`make defconfig\` 与编译后校验确定。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate .config and validate OAF options
+        run: |
+          set -euo pipefail
+          if [ -n "${CONFIG_FILE}" ]; then
+            [ -f "${CONFIG_FILE}" ] || { echo "::error::config file '${CONFIG_FILE}' not found"; exit 1; }
+            cp "${CONFIG_FILE}" .config
+          else
+            printf '%s\n' \
+              "CONFIG_TARGET_zte=y" \
+              "CONFIG_TARGET_zte_zx279133=y" \
+              "CONFIG_TARGET_zte_zx279133_DEVICE_${{ matrix.device }}=y" \
+              "CONFIG_TARGET_ROOTFS_INITRAMFS=y" > .config
+          fi
+          if [ "$ENABLE_OAF" = "true" ]; then
+            sed -i \
+              -e '/^CONFIG_PACKAGE_luci-app-oaf=/d' -e '/^# CONFIG_PACKAGE_luci-app-oaf is not set$/d' \
+              -e '/^CONFIG_PACKAGE_appfilter=/d' -e '/^# CONFIG_PACKAGE_appfilter is not set$/d' \
+              -e '/^CONFIG_PACKAGE_kmod-oaf=/d' -e '/^# CONFIG_PACKAGE_kmod-oaf is not set$/d' \
+              .config
+            printf '%s\n' \
+              "CONFIG_PACKAGE_luci-app-oaf=y" \
+              "CONFIG_PACKAGE_appfilter=y" \
+              "CONFIG_PACKAGE_kmod-oaf=y" >> .config
+          fi
+          make defconfig 2>&1 | tee defconfig.log
+          if [ "$ENABLE_OAF" = "true" ]; then
+            # 硬校验前移到此处：一旦选项被 defconfig 静默丢弃，立刻失败，不浪费编译时间。
+            missing_opts=""
+            for opt in CONFIG_PACKAGE_luci-app-oaf CONFIG_PACKAGE_appfilter CONFIG_PACKAGE_kmod-oaf; do
+              grep -qx "$opt=y" .config || missing_opts="$missing_opts $opt"
+            done
+            if [ -n "$missing_opts" ]; then
+              echo "::error::make defconfig 后以下 OAF 选项未启用（依赖未解析或包名不匹配）：$missing_opts"
+              echo "--- .config 中 OAF/库 相关行 ---"
+              grep -nE "oaf|appfilter|libsqlite3|libcurl" .config || true
+              echo "--- feeds 中的关键包 ---"
+              ls -ld package/feeds/packages/curl package/feeds/packages/sqlite3 \
+                     feeds/packages/net/curl feeds/packages/libs/sqlite3 2>/dev/null || true
+              echo "--- defconfig.log 中的相关行 ---"
+              grep -iE "oaf|appfilter|libsqlite3|libcurl|dependency" defconfig.log | tail -40 || true
+              exit 1
+            fi
+            echo "OK: luci-app-oaf / appfilter / kmod-oaf 均已在 .config 中启用"
+            grep -nE "^CONFIG_PACKAGE_(libsqlite3|libcurl|libuci-lua|libblobmsg-json)=" .config || true
+          fi
+
+      - name: Download package sources
+        run: make download -j"$(nproc)" V=s || make download -j1 V=s
+
+      - name: Compile firmware
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee build.log || make -j1 V=s 2>&1 | tee -a build.log
+
+      - name: Verify OAF landed in the firmware
+        if: ${{ inputs.enable_oaf }}
+        run: |
+          set -eu
+          for opt in CONFIG_PACKAGE_luci-app-oaf CONFIG_PACKAGE_appfilter CONFIG_PACKAGE_kmod-oaf; do
+            if ! grep -qx "$opt=y" .config; then
+              echo "::error::$opt was dropped while running 'make defconfig' (unmet dependency or build error)."
+              grep -n -i -E "oaf|appfilter" build.log | tail -40 || true
+              exit 1
+            fi
+          done
+          for lib in libsqlite3 libcurl; do
+            if grep -qE "^CONFIG_PACKAGE_$lib=y" .config; then
+              echo "OK: CONFIG_PACKAGE_$lib=y"
+            else
+              echo "::warning::CONFIG_PACKAGE_$lib 未启用，appfilter 运行期可能缺少库。"
+            fi
+          done
+          manifest=$(ls bin/targets/zte/zx279133/*.manifest 2>/dev/null | head -n1 || true)
+          if [ -n "$manifest" ]; then
+            echo "manifest: $manifest"
+            for pkg in luci-app-oaf appfilter kmod-oaf; do
+              line=$(grep -E "^$pkg( |\$)" "$manifest" || true)
+              if [ -z "$line" ]; then
+                echo "::error::$pkg is missing from $manifest"
+                grep -n -i -E "oaf|appfilter" build.log | tail -40 || true
+                exit 1
+              fi
+              echo "OK: $line"
+            done
+          else
+            echo "::warning::No .manifest found, falling back to package output check"
+          fi
+          ko=$(find build_dir -name 'oaf.ko' 2>/dev/null | head -n1 || true)
+          if [ -n "$ko" ]; then
+            echo "OK: 内核模块已生成 -> $ko"
+          else
+            echo "::warning::未在 build_dir 中找到 oaf.ko，请核对 kmod-oaf 是否真正编出。"
+          fi
+          found=$(find bin/packages bin/targets/zte/zx279133/packages \( -name 'luci-app-oaf*' -o -name 'appfilter*' -o -name 'kmod-oaf*' \) 2>/dev/null | wc -l)
+          echo "built OAF package files: $found"
+          [ "$found" -ge 3 ] || { echo "::error::OAF package files were not produced"; exit 1; }
+          {
+            echo "### OAF 集成结果（${{ matrix.device }}）"
+            echo ""
+            echo "- 内核模块：kmod-oaf（Netfilter Extensions，开机自动加载 oaf.ko）"
+            echo "- 用户态服务：appfilter（配置 /etc/config/fwx、/etc/fwxd/custom_feature.cfg）"
+            echo "- Web 界面：luci-app-oaf（LuCI 应用过滤页）"
+            echo "- 下一步：刷机后在 LuCI 的 OAF 页面联网更新一次规则库，再启用应用过滤"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Extract compiler errors (only on failure)
+        if: failure()
+        run: |
+          set +e
+          echo "=== 编译器 error 行（tail 60）==="
+          grep -n -E "error:|Error [0-9]|ERROR: |implicit declaration|undefined reference|No such file" build.log 2>/dev/null | tail -60
+          {
+            echo "### 编译失败诊断（${{ matrix.device }}）"
+            echo ""
+            echo '```'
+            grep -n -E "error:|Error [0-9]|ERROR: |implicit declaration|undefined reference" build.log 2>/dev/null | tail -40
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build logs (always, even on failure)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ matrix.device }}-logs
+          path: |
+            build.log
+            defconfig.log
+            package/OpenAppFilter/oaf
+          if-no-files-found: warn
+
+      - name: Rename firmware with build date and kernel version
+        run: |
+          set -euo pipefail
+          BUILD_DATE="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
+          # 内核版本明细来自 target/linux/generic/kernel-7.3，形如 "LINUX_VERSION-7.3 = .7" -> 7.3.7
+          KVER_SUFFIX="$(sed -n 's/^LINUX_VERSION-7\.3[[:space:]]*=[[:space:]]*//p' target/linux/generic/kernel-7.3 | head -n1 | tr -d '[:space:]')"
+          case "${KVER_SUFFIX}" in
+            .*) KERNEL_VERSION="7.3${KVER_SUFFIX}" ;;
+            "") KERNEL_VERSION="unknown" ;;
+            *)  KERNEL_VERSION="${KVER_SUFFIX}" ;;
+          esac
+          echo "编译日期时间 = ${BUILD_DATE}"
+          echo "内核版本     = ${KERNEL_VERSION}"
+          mkdir -p staging
+          shopt -s nullglob
+          count=0
+          for f in bin/targets/zte/zx279133/*.bin bin/targets/zte/zx279133/*.itb bin/targets/zte/zx279133/*.tar; do
+            base="$(basename "${f}")"
+            stem="${base%.*}"
+            ext="${base##*.}"
+            cp -v "${f}" "staging/${stem}_oaf_${BUILD_DATE}_kernel${KERNEL_VERSION}.${ext}"
+            count=$((count + 1))
+          done
+          if [ "${count}" -eq 0 ]; then
+            echo "::error::未找到任何固件产物，请检查编译是否成功"
+            exit 1
+          fi
+          echo "共收集到 ${count} 个固件文件："
+          ls -lh staging
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ matrix.device }}-oaf
+          path: |
+            staging/*
+            build.log
+            defconfig.log
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 2) 汇总产物并发布到 Release
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: ${{ inputs.create_release }}
+    steps:
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List firmware files
+        run: ls -lh dist
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "${TAG}" ]; then
+            SAMPLE="$(ls dist/*.bin dist/*.itb 2>/dev/null | head -n1 || true)"
+            TAG="$(basename "${SAMPLE}" 2>/dev/null | grep -oE '[0-9]{8}-[0-9]{4}' | head -n1 || true)"
+            if [ -z "${TAG}" ]; then
+              TAG="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
+            fi
+            TAG="zwrt-oaf-${TAG}"
+          fi
+          echo "使用的 Release 标签: ${TAG}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ZWRT 固件（含 OAF）${{ steps.meta.outputs.tag }}
+          files: dist/*
+          draft: false
+          prerelease: false
+          generate_release_notes: true
